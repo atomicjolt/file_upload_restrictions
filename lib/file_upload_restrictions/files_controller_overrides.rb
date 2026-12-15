@@ -2,30 +2,63 @@ module FileUploadRestrictions
   module FilesControllerOverrides
     extend ActiveSupport::Concern
 
-      def api_create
-        @policy, @attachment = Attachment.decode_policy(params[:Policy], params[:Signature])
-        @context = @attachment.context
-        size_limit = @context&.account && @context&.account.max_file_size[:value]&.to_f
+    DEFAULT_FILE_TYPE_ERROR_MESSAGE = "File type not allowed.".freeze
 
-        if (file_size_plugin = Canvas::Plugin.find("file_upload_restrictions")) && file_size_plugin.enabled? && (file_size_plugin.settings[:enable_file_types] == "true")
-          if !(Account::Settings.file_type_restrictions.include? File.extname(params[:attachment][:uploaded_data].original_filename).delete_prefix("."))
-            custom_message = Canvas::Plugin.find("file_upload_restrictions").settings[:file_type_error_message]
-            not_allowed = custom_message.nil? ? "File type not allowed." : custom_message
-            render status: :unsupported_media_type, json: {
-              aj_message: not_allowed,
-              message: not_allowed
-            }
-            return
-          end
-          if (size_limit && ((size_limit * 1024 * 1024) <= params[:attachment][:uploaded_data].tempfile.size))
-            render status: :payload_too_large, json: {
-              message: "File size is larger than allowed maximum of #{size_limit} MB",
-              aj_message: "File size is larger than allowed maximum of #{size_limit} MB"
-            }
-            return
-          end
-        end
-        super
+    def api_create
+      plugin = Canvas::Plugin.find(:file_upload_restrictions)
+      return super unless plugin&.enabled? && plugin.settings[:enable_file_types] == "true"
+
+      # Let core Canvas handle missing/invalid policies (it responds 400).
+      policy, attachment = Attachment.decode_policy(params[:Policy], params[:Signature])
+      return super unless policy && attachment
+
+      # Mirror core's lookup: some upload flows (e.g. quiz submission files)
+      # send the file as `file` rather than `attachment[uploaded_data]`.
+      uploaded_data = params[:file] || (params[:attachment] && params[:attachment][:uploaded_data])
+      return super unless uploaded_data.respond_to?(:original_filename)
+
+      extension = File.extname(uploaded_data.original_filename.to_s).delete_prefix(".").downcase
+      unless Account::Settings.file_type_restrictions.include?(extension)
+        not_allowed = plugin.settings[:file_type_error_message].presence || DEFAULT_FILE_TYPE_ERROR_MESSAGE
+        render status: :unsupported_media_type, json: {
+          aj_message: not_allowed,
+          message: not_allowed
+        }
+        return
       end
+
+      size_limit = max_file_size_for(attachment.context)
+      if size_limit && (size_limit * 1024 * 1024) <= uploaded_data.size
+        message = "File size is larger than allowed maximum of #{size_limit} MB"
+        render status: :payload_too_large, json: {
+          message: message,
+          aj_message: message
+        }
+        return
+      end
+
+      super
+    end
+
+    private
+
+    # Returns the max file size (in MB) configured on the account that owns the
+    # upload's context, or nil when no limit applies.
+    def max_file_size_for(context)
+      account = upload_restriction_account(context)
+      return nil unless account.respond_to?(:max_file_size)
+
+      account.max_file_size&.dig(:value).presence&.to_f
+    end
+
+    # Resolves the Account for an attachment context. Quiz submissions and
+    # assignments don't have an account of their own; use the course (or other
+    # context) they belong to.
+    def upload_restriction_account(context)
+      context = context.context if context.is_a?(::Quizzes::QuizSubmission) || context.is_a?(::Assignment)
+      return context if context.is_a?(::Account)
+
+      context.try(:account)
+    end
   end
 end
