@@ -51,19 +51,14 @@ module FileUploadRestrictions
       account.max_file_size&.dig(:value).presence&.to_f
     end
 
-    # Resolves the Account for an attachment context. Not every context has an
-    # `account` method (e.g. Quizzes::QuizSubmission, Assignment), so walk up
-    # through `context` until we find one that does.
+    # Resolves the Account for an attachment context. Quiz submissions and
+    # assignments don't have an account of their own; use the course (or other
+    # context) they belong to.
     def upload_restriction_account(context)
-      3.times do
-        return nil if context.nil?
-        return context if context.is_a?(::Account)
-        return context.account if context.respond_to?(:account)
-        return nil unless context.respond_to?(:context)
+      context = context.context if context.is_a?(::Quizzes::QuizSubmission) || context.is_a?(::Assignment)
+      return context if context.is_a?(::Account)
 
-        context = context.context
-      end
-      nil
+      context.try(:account)
     end
   end
 end
